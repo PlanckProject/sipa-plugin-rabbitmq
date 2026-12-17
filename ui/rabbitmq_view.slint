@@ -1,0 +1,582 @@
+import { Button, CheckBox, ComboBox, LineEdit, ScrollView, TextEdit } from "std-widgets.slint";
+
+export struct RabbitHeader {
+    key: string,
+    value: string,
+}
+
+component ActionButton inherits Rectangle {
+    in property <string> label;
+    in property <image> icon;
+    in property <bool> icon-only;
+    in property <color> fg;
+    in property <color> outline;
+    in property <bool> disabled;
+    callback clicked <=> control.clicked;
+    forward-focus: control;
+
+    height: 30px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: control.has-focus ? root.fg : root.outline;
+    opacity: root.disabled ? 0.5 : 1;
+    Rectangle {
+        border-radius: parent.border-radius;
+        background: root.fg;
+        opacity: hit.pressed ? 0.15 : hit.has-hover ? 0.08 : 0;
+        animate opacity { duration: 100ms; }
+    }
+    HorizontalLayout {
+        padding-left: root.icon-only ? 0px : 10px;
+        padding-right: root.icon-only ? 0px : 10px;
+        spacing: 6px;
+        alignment: center;
+        cross-axis-alignment: center;
+        if root.icon.width > 0: Image {
+            width: 15px;
+            height: 15px;
+            source: root.icon;
+            colorize: root.fg;
+        }
+        if !root.icon-only: Text {
+            text: root.label;
+            font-size: 13px;
+            font-weight: 600;
+            color: root.fg;
+            vertical-alignment: center;
+        }
+    }
+    control := Button {
+        width: parent.width;
+        height: parent.height;
+        opacity: 0;
+        text: root.label;
+        enabled: !root.disabled;
+    }
+    hit := TouchArea {
+        enabled: !root.disabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component Setting inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    in property <string> hint;
+    in property <color> fg;
+    in property <bool> secret;
+    in property <bool> locked;
+    callback edited(string) -> bool;
+
+    height: 32px;
+    min-width: 0px;
+    horizontal-stretch: 1;
+    HorizontalLayout {
+        spacing: 8px;
+        cross-axis-alignment: center;
+        Text { width: 102px; text: root.label; color: root.fg; font-size: 13px; }
+        LineEdit {
+            min-width: 0px;
+            horizontal-stretch: 1;
+            enabled: !root.locked;
+            accessible-label: root.label;
+            input-type: root.secret ? InputType.password : InputType.text;
+            placeholder-text: root.hint;
+            text: root.value;
+            edited(val) => { if !root.edited(val) { self.text = root.value; } }
+        }
+    }
+}
+
+export component RabbitMqPluginView inherits Rectangle {
+    in property <color> theme-surface;
+    in property <color> theme-surface-alt;
+    in property <color> theme-card;
+    in property <color> theme-border;
+    in property <color> theme-text;
+    in property <color> theme-text-muted;
+    in property <color> theme-accent;
+    in property <color> theme-accent-bg;
+    in property <color> plugin-accent;
+    in-out property <string> request-name;
+    in property <bool> is-loading;
+    in property <bool> is-connected;
+    in property <string> operation: "queue_info";
+    in property <string> host;
+    in property <string> port;
+    in property <string> vhost;
+    in property <string> timeout-ms;
+    in property <bool> tls;
+    in property <string> username;
+    in property <string> password;
+    in property <string> queue;
+    in property <string> prefetch;
+    in property <bool> acknowledge;
+    in property <string> exchange;
+    in property <string> routing-key;
+    in property <string> body-encoding: "text";
+    in property <string> message-body;
+    in property <int> field-limit;
+    in property <int> body-limit;
+    in property <int> large-body-bytes;
+    in property <bool> persistent;
+    in property <string> content-type;
+    in property <string> correlation-id;
+    in property <[RabbitHeader]> headers;
+
+    private property <bool> locked: root.is-loading || root.is-connected;
+    private property <bool> publishing: root.operation == "publish";
+    private property <bool> consuming: root.operation == "consume";
+    private property <bool> edit-rejected;
+    private property <color> on-accent: root.theme-accent.to-oklch().lightness > 0.74 ? #051209 : #ffffff;
+    private property <length> gutter: root.width < 600px ? 10px : 16px;
+    private property <int> active-subtab: 0;
+    private property <[string]> tabs: root.publishing ? ["Message", "Headers", "Connection", "Auth"]
+        : root.consuming ? ["Consumer", "Connection", "Auth"] : ["Queue", "Connection", "Auth"];
+    private property <string> section: root.tabs[root.active-subtab];
+
+    callback request-name-changed(string);
+    callback save-clicked();
+    callback send-clicked();
+    callback disconnect-clicked();
+    callback operation-changed(string);
+    callback field-changed(string, string);
+    callback tls-changed(bool);
+    callback persistent-changed(bool);
+    callback acknowledge-changed(bool);
+    callback add-header();
+    callback update-header-key(int, string);
+    callback update-header-value(int, string);
+    callback remove-header(int);
+
+    function accept-edit(value: string, limit: int) -> bool {
+        root.edit-rejected = value.character-count > limit
+            || (value.replace-all("", "\u{9}").character-count - 1) / 2 > limit;
+        return !root.edit-rejected;
+    }
+
+    function edit-field(key: string, value: string) -> bool {
+        if !root.accept-edit(value, root.field-limit) { return false; }
+        root.field-changed(key, value);
+        return true;
+    }
+
+    background: root.theme-surface;
+    VerticalLayout {
+        width: root.width;
+        height: root.height;
+        padding-left: root.gutter;
+        padding-right: root.gutter;
+        padding-top: root.height < 290px ? 8px : 12px;
+        padding-bottom: root.height < 290px ? 8px : 12px;
+        spacing: root.height < 290px ? 6px : 10px;
+
+        HorizontalLayout {
+            spacing: 8px;
+            cross-axis-alignment: center;
+            Rectangle {
+                horizontal-stretch: 0;
+                height: 24px;
+                border-radius: 5px;
+                background: root.plugin-accent.transparentize(87%);
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    spacing: 6px;
+                    cross-axis-alignment: center;
+                    Rectangle { width: 6px; height: 6px; border-radius: 3px; background: root.plugin-accent; }
+                    Text { text: "RabbitMQ"; color: root.theme-text; font-size: 12px; font-weight: 600; }
+                }
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                height: 30px;
+                border-radius: 5px;
+                clip: true;
+                background: title-hit.has-hover ? root.theme-card : transparent;
+                title-hit := TouchArea {
+                    mouse-cursor: text;
+                    clicked => { title.focus(); }
+                    if !title.has-focus: Text {
+                        x: 8px;
+                        width: parent.width - 16px;
+                        text: root.request-name == "" ? "Untitled RabbitMQ request" : root.request-name;
+                        color: root.request-name == "" ? root.theme-text-muted : root.theme-text;
+                        font-size: 14px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    title := LineEdit {
+                        width: parent.width;
+                        height: parent.height;
+                        opacity: self.has-focus ? 1 : 0;
+                        accessible-label: "Request name";
+                        text <=> root.request-name;
+                        edited(val) => { root.request-name-changed(val); }
+                    }
+                }
+            }
+            ActionButton {
+                icon: @image-url("icons/save.svg");
+                label: "Save";
+                outline: root.theme-border;
+                fg: root.theme-text;
+                clicked => { root.save-clicked(); }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            ComboBox {
+                width: 166px;
+                height: 36px;
+                accessible-label: "Operation";
+                enabled: !root.locked;
+                model: ["Inspect queue", "Publish message", "Consume messages"];
+                current-index: root.publishing ? 1 : root.consuming ? 2 : 0;
+                selected(_) => {
+                    root.active-subtab = 0;
+                    root.operation-changed(self.current-index == 1 ? "publish" : self.current-index == 2 ? "consume" : "queue_info");
+                }
+            }
+            LineEdit {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                height: 36px;
+                accessible-label: "Broker host";
+                enabled: !root.locked;
+                placeholder-text: "Broker hostname or IP";
+                text: root.host;
+                edited(val) => { if !root.edit-field("host", val) { self.text = root.host; } }
+                accepted(_) => { if !root.locked { root.send-clicked(); } }
+            }
+            if root.is-connected: ActionButton {
+                label: "Disconnect";
+                height: 36px;
+                min-width: 108px;
+                outline: root.theme-border;
+                fg: root.theme-surface.to-oklch().lightness > 0.6 ? #b4232e : #ff908b;
+                clicked => { root.disconnect-clicked(); }
+            }
+            if !root.is-connected: ActionButton {
+                icon: @image-url("icons/send.svg");
+                label: root.is-loading ? "Running..." : root.publishing ? "Publish"
+                    : root.consuming ? (root.acknowledge ? "Connect" : "Preview") : "Inspect";
+                height: 36px;
+                min-width: 108px;
+                background: root.theme-accent;
+                fg: root.on-accent;
+                disabled: root.is-loading;
+                clicked => { root.send-clicked(); }
+            }
+        }
+
+        Rectangle {
+            height: 34px;
+            Rectangle {
+                x: -root.gutter;
+                y: parent.height - 1px;
+                width: root.width;
+                height: 1px;
+                background: root.theme-border;
+            }
+            HorizontalLayout {
+                alignment: start;
+                spacing: 2px;
+                for tab[index] in root.tabs: ActionButton {
+                    label: tab == "Headers" && root.headers.length > 0 ? "Headers (\{root.headers.length})" : tab;
+                    height: 34px;
+                    fg: root.active-subtab == index ? root.theme-text : root.theme-text-muted;
+                    clicked => { root.active-subtab = index; }
+                    if root.active-subtab == index: Rectangle {
+                        y: parent.height - 2px;
+                        height: 2px;
+                        background: root.plugin-accent;
+                    }
+                }
+            }
+        }
+
+        if root.edit-rejected: Text {
+            text: "Text too large to edit here. The previous value was kept.";
+            wrap: word-wrap;
+            font-size: 12px;
+            color: root.theme-text;
+        }
+        panel := Rectangle {
+            vertical-stretch: 1;
+            min-height: 0px;
+            clip: true;
+            if root.section == "Queue" || root.section == "Consumer": ScrollView {
+                content-width: self.visible-width;
+                VerticalLayout {
+                    spacing: 10px;
+                    alignment: start;
+                    Setting {
+                        label: "Queue";
+                        value: root.queue;
+                        hint: "Existing queue name";
+                        fg: root.theme-text;
+                        locked: root.locked;
+                        edited(val) => { return root.edit-field("queue", val); }
+                    }
+                    if root.consuming: Setting {
+                        label: "Prefetch";
+                        value: root.prefetch;
+                        hint: "1 to 64";
+                        fg: root.theme-text;
+                        locked: root.locked;
+                        edited(val) => { return root.edit-field("prefetch", val); }
+                    }
+                    if root.consuming: CheckBox {
+                        text: "Acknowledge and remove messages";
+                        checked: root.acknowledge;
+                        enabled: !root.locked;
+                        toggled => { root.acknowledge-changed(self.checked); }
+                    }
+                    Text {
+                        wrap: word-wrap;
+                        font-size: 12px;
+                        color: root.theme-text-muted;
+                        text: !root.consuming ? "Inspect shows ready messages and active consumer counts without reading or creating the queue."
+                            : root.acknowledge ? "After connecting, send START in the output panel within 60 seconds. Messages are removed as they enter the plugin output stream."
+                            : "Preview holds messages without acknowledging until the prefetch count or timeout is reached. RabbitMQ normally requeues them on disconnect. Redelivery limits apply.";
+                    }
+                }
+            }
+
+            if root.section == "Message": ScrollView {
+                content-width: self.visible-width;
+                VerticalLayout {
+                    spacing: 8px;
+                    alignment: start;
+                    HorizontalLayout {
+                        spacing: 10px;
+                        cross-axis-alignment: center;
+                        Setting {
+                            label: "Exchange";
+                            hint: "Default exchange";
+                            value: root.exchange;
+                            fg: root.theme-text;
+                            edited(val) => { return root.edit-field("exchange", val); }
+                        }
+                        CheckBox {
+                            text: "Persistent";
+                            checked: root.persistent;
+                            toggled => { root.persistent-changed(self.checked); }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        cross-axis-alignment: center;
+                        Setting {
+                            label: "Routing key";
+                            hint: root.exchange == "" ? "Queue name" : "Optional routing key";
+                            value: root.routing-key;
+                            fg: root.theme-text;
+                            edited(val) => { return root.edit-field("routing_key", val); }
+                        }
+                        ComboBox {
+                            width: 112px;
+                            accessible-label: "Body encoding";
+                            enabled: root.large-body-bytes == 0;
+                            model: ["UTF-8", "Base64"];
+                            current-index: root.body-encoding == "base64" ? 1 : 0;
+                            selected(_) => { root.field-changed("body_encoding", self.current-index == 1 ? "base64" : "text"); }
+                        }
+                    }
+                    if root.large-body-bytes > 0: HorizontalLayout {
+                        spacing: 8px;
+                        cross-axis-alignment: center;
+                        Text {
+                            horizontal-stretch: 1;
+                            wrap: word-wrap;
+                            color: root.theme-text-muted;
+                            font-size: 12px;
+                            text: "Too large to edit here (\{root.large-body-bytes} bytes of text). Publish uses the full body.";
+                        }
+                        ActionButton {
+                            label: "Clear body";
+                            fg: root.theme-text;
+                            outline: root.theme-border;
+                            clicked => { root.field-changed("body", ""); }
+                        }
+                    }
+                    if root.large-body-bytes == 0: TextEdit {
+                        height: max(100px, panel.height - 82px);
+                        accessible-label: "Message body";
+                        font-family: "Consolas";
+                        font-size: 13px;
+                        placeholder-text: root.body-encoding == "base64" ? "Base64-encoded message body" : "Message body";
+                        text: root.message-body;
+                        edited(val) => {
+                            if root.accept-edit(val, root.body-limit) {
+                                root.field-changed("body", val);
+                            } else {
+                                self.text = root.message-body;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if root.section == "Headers": ScrollView {
+                content-width: self.visible-width;
+                VerticalLayout {
+                    spacing: 8px;
+                    alignment: start;
+                    Setting {
+                        label: "Content type";
+                        hint: "e.g. application/json";
+                        value: root.content-type;
+                        fg: root.theme-text;
+                        edited(val) => { return root.edit-field("content_type", val); }
+                    }
+                    Setting {
+                        label: "Correlation ID";
+                        hint: "Optional";
+                        value: root.correlation-id;
+                        fg: root.theme-text;
+                        edited(val) => { return root.edit-field("correlation_id", val); }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        alignment: start;
+                        cross-axis-alignment: center;
+                        ActionButton {
+                            icon: @image-url("icons/plus.svg");
+                            label: "Add header";
+                            background: root.theme-accent-bg;
+                            fg: root.theme-text;
+                            clicked => { root.add-header(); }
+                        }
+                        if root.headers.length == 0: Text {
+                            text: "No additional headers";
+                            font-size: 12px;
+                            color: root.theme-text-muted;
+                        }
+                    }
+                    for row[idx] in root.headers: HorizontalLayout {
+                        spacing: 8px;
+                        LineEdit {
+                            horizontal-stretch: 1;
+                            preferred-width: 0px;
+                            min-width: 0px;
+                            height: 32px;
+                            accessible-label: "Header name";
+                            text: row.key;
+                            placeholder-text: "Header name";
+                            edited(val) => {
+                                if root.accept-edit(val, root.field-limit) {
+                                    root.update-header-key(idx, val);
+                                } else {
+                                    self.text = row.key;
+                                }
+                            }
+                        }
+                        LineEdit {
+                            horizontal-stretch: 2;
+                            preferred-width: 0px;
+                            min-width: 0px;
+                            height: 32px;
+                            accessible-label: "Header value";
+                            text: row.value;
+                            placeholder-text: "Header value";
+                            edited(val) => {
+                                if root.accept-edit(val, root.field-limit) {
+                                    root.update-header-value(idx, val);
+                                } else {
+                                    self.text = row.value;
+                                }
+                            }
+                        }
+                        ActionButton {
+                            icon: @image-url("icons/trash.svg");
+                            label: "Remove header";
+                            icon-only: true;
+                            width: 32px;
+                            height: 32px;
+                            fg: root.theme-text-muted;
+                            clicked => { root.remove-header(idx); }
+                        }
+                    }
+                }
+            }
+
+            if root.section == "Connection": ScrollView {
+                content-width: self.visible-width;
+                VerticalLayout {
+                    spacing: 10px;
+                    alignment: start;
+                    Setting {
+                        label: "Port";
+                        hint: root.tls ? "5671" : "5672";
+                        value: root.port;
+                        locked: root.locked;
+                        fg: root.theme-text;
+                        edited(val) => { return root.edit-field("port", val); }
+                    }
+                    Setting {
+                        label: "Virtual host";
+                        value: root.vhost;
+                        locked: root.locked;
+                        fg: root.theme-text;
+                        edited(val) => { return root.edit-field("vhost", val); }
+                    }
+                    Setting {
+                        label: "Timeout (ms)";
+                        value: root.timeout-ms;
+                        locked: root.locked;
+                        fg: root.theme-text;
+                        edited(val) => { return root.edit-field("timeout_ms", val); }
+                    }
+                    CheckBox {
+                        text: "Use TLS (AMQPS)";
+                        checked: root.tls;
+                        enabled: !root.locked;
+                        toggled => { root.tls-changed(self.checked); }
+                    }
+                    Text {
+                        text: "Leave the port blank for the protocol default. Enter the virtual host literally, without URL encoding.";
+                        wrap: word-wrap;
+                        color: root.theme-text-muted;
+                        font-size: 12px;
+                    }
+                }
+            }
+
+            if root.section == "Auth": ScrollView {
+                content-width: self.visible-width;
+                VerticalLayout {
+                    spacing: 10px;
+                    alignment: start;
+                    Setting {
+                        label: "Username";
+                        value: root.username;
+                        fg: root.theme-text;
+                        locked: root.locked;
+                        edited(val) => { return root.edit-field("username", val); }
+                    }
+                    Setting {
+                        label: "Password";
+                        hint: "Required";
+                        value: root.password;
+                        secret: true;
+                        fg: root.theme-text;
+                        locked: root.locked;
+                        edited(val) => { return root.edit-field("password", val); }
+                    }
+                    Text {
+                        text: "Saved requests and history can include the password. Use TLS to protect credentials in transit.";
+                        wrap: word-wrap;
+                        color: root.theme-text-muted;
+                        font-size: 12px;
+                    }
+                }
+            }
+        }
+    }
+}
