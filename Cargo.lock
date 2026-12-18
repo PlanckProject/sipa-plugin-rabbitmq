@@ -1786,7 +1786,9 @@ dependencies = [
 
 [[package]]
 name = "sipa-plugin-sdk"
-version = "0.1.1"
+version = "0.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "39e57b2f293c530516ed6de3d399330de25642922f8ab75b5ac9a764b7984591"
 dependencies = [
  "async-trait",
  "futures-util",

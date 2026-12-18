@@ -9,5 +9,5 @@ base64 = "0.23.1"
 futures-util = "0.3.34"
 lapin = "4.13.0"
 serde_json = "1.0.157"
-sipa-plugin-sdk = { path = "../../core/crates/sipa-plugin-sdk" }
+sipa-plugin-sdk = "0.0.1"
 tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "sync", "time"] }

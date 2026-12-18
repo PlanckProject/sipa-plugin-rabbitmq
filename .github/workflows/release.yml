@@ -1,0 +1,216 @@
+name: Release plugin
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: release-plugin-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Check for prepared sources from an earlier attempt
+        id: prepared
+        if: github.run_attempt != 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          artifact=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" \
+            -f name=plugin-release-source --jq '.artifacts[] | select(.expired == false) | .id')
+          echo "artifact=$artifact" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust stable
+        if: steps.prepared.outputs.artifact == ''
+        run: rustup toolchain install stable --profile minimal
+
+      - name: Install cargo-edit
+        if: steps.prepared.outputs.artifact == ''
+        run: cargo +stable install cargo-edit --version 0.13.14 --locked --no-default-features --features set-version
+
+      - name: Prepare plugin sources
+        if: steps.prepared.outputs.artifact == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh auth setup-git --hostname github.com
+          git config --global user.name 'github-actions[bot]'
+          git config --global user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          mkdir -p prepared
+
+          plugin="${GITHUB_REPOSITORY##*/}"
+          protocol="${plugin#sipa-plugin-}"
+          git clone --no-checkout --no-tags --single-branch --branch main \
+            "https://github.com/$GITHUB_REPOSITORY.git" "$plugin"
+          cd "$plugin"
+          git switch --create release "$GITHUB_SHA"
+
+          cargo +stable set-version --bump patch --package "$plugin"
+          cargo +stable update --workspace
+          version=$(cargo +stable metadata --locked --no-deps --format-version 1 | \
+            jq --exit-status --raw-output --arg plugin "$plugin" '.packages[] | select(.name == $plugin) | .version')
+
+          git commit -m "Release v$version" -m "[skip ci]" -- Cargo.toml Cargo.lock
+          git bundle create ../prepared/plugin.bundle release "^$GITHUB_SHA"
+          git archive --prefix="$plugin/" --output=../prepared/plugin.tar HEAD
+          printf '%s\t%s\t%s\n' "$plugin" "$protocol" "$version" > ../prepared/version.tsv
+
+      - uses: actions/upload-artifact@v7
+        if: steps.prepared.outputs.artifact == ''
+        with:
+          name: plugin-release-source
+          path: prepared/
+          if-no-files-found: error
+
+  build:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+          - runner: macos-15
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: plugin-release-source
+          path: prepared
+
+      - name: Install Rust stable
+        env:
+          RELEASE_TARGET: ${{ matrix.target }}
+        run: rustup toolchain install stable --profile minimal --target "$RELEASE_TARGET"
+
+      - name: Build and package the plugin
+        env:
+          RELEASE_TARGET: ${{ matrix.target }}
+          AWS_LC_SYS_PREBUILT_NASM: '1'
+        run: |
+          tar -xf prepared/plugin.tar
+          IFS=$'\t' read -r plugin protocol version < prepared/version.tsv
+          version=${version%$'\r'}
+          source="$plugin"
+          manifest_version=$(cd "$source" && cargo +stable metadata --locked --no-deps --format-version 1 | \
+            jq --exit-status --raw-output --arg plugin "$plugin" '.packages[] | select(.name == $plugin) | .version' | tr -d '\r')
+          if [[ $manifest_version != "$version" ]]; then
+            echo "Prepared version $version disagrees with $source/Cargo.toml ($manifest_version)" >&2
+            exit 1
+          fi
+          (cd "$source" && cargo +stable build --release --locked --bin "$plugin" \
+            --target "$RELEASE_TARGET" --target-dir ../target)
+
+          binary="$plugin"
+          if [[ $RUNNER_OS == Windows ]]; then
+            binary+=".exe"
+          fi
+          executable="target/$RELEASE_TARGET/release/$binary"
+          if command -v sha256sum >/dev/null; then
+            checksum=$(sha256sum "$executable")
+          else
+            checksum=$(shasum -a 256 "$executable")
+          fi
+          sdk_manifest=$(cd "$source" && cargo +stable metadata --locked --format-version 1 | \
+            jq --exit-status --raw-output '.packages[] | select(.name == "sipa-plugin-sdk") | .manifest_path' | tr -d '\r')
+          sdk_manifest=${sdk_manifest//\\//}
+          sdk_dir=${sdk_manifest%/*}
+          api_version=$(awk '{ sub(/\r$/, "") } /^pub const KERNEL_API_VERSION: u32 = [0-9]+;$/ { sub(/;$/, "", $NF); print $NF }' \
+            "$sdk_dir/src/manifest.rs")
+          if [[ ! $api_version =~ ^[0-9]+$ ]]; then
+            echo "Could not read the Sipa kernel API version" >&2
+            exit 1
+          fi
+
+          plugin_id="sipa.$protocol"
+          folder="package/$plugin_id/$version"
+          mkdir -p "$folder" dist
+          cp -p "$executable" "$source/LICENSE" "$folder/"
+          cat > "$folder/plugin.toml" <<EOF
+          id = "$plugin_id"
+          version = "$version"
+          binary = "$binary"
+          kernel_api_version = $api_version
+          sha256 = "${checksum%% *}"
+          EOF
+          tar -czf "dist/$plugin-v$version-$RELEASE_TARGET.tar.gz" -C package "$plugin_id"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: plugin-packages-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: plugin-release-source
+          path: prepared
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: plugin-packages-*
+          path: dist
+          merge-multiple: true
+
+      - name: Push the version commit and publish the GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GH_ACTIONS_PAT || github.token }}
+        run: |
+          gh auth setup-git --hostname github.com
+          shopt -s nullglob
+
+          IFS=$'\t' read -r plugin _ version < prepared/version.tsv
+          tag="v$version"
+          repo="$GITHUB_REPOSITORY"
+          assets=(dist/"$plugin-$tag-"*.tar.gz)
+          if [[ ${#assets[@]} -ne 4 ]]; then
+            echo "Expected four packages for $plugin $tag" >&2
+            exit 1
+          fi
+
+          git clone --no-checkout --no-tags --single-branch --branch main "https://github.com/$repo.git" "$plugin"
+          git -C "$plugin" fetch "$PWD/prepared/plugin.bundle" release
+          commit=$(git -C "$plugin" rev-parse FETCH_HEAD)
+          remote_tag=$(git -C "$plugin" ls-remote --refs origin "refs/tags/$tag")
+          if [[ -z $remote_tag ]]; then
+            git -C "$plugin" push --atomic origin "$commit:refs/heads/main" "$commit:refs/tags/$tag"
+          elif [[ ${remote_tag%%$'\t'*} != "$commit" ]]; then
+            echo "$repo already has a different commit at $tag" >&2
+            exit 1
+          fi
+
+          if draft=$(gh release view "$tag" --repo "$repo" --json isDraft --jq .isDraft 2>/dev/null); then
+            if [[ $draft == false ]]; then
+              exit 0
+            fi
+            gh release upload "$tag" --repo "$repo" --clobber "${assets[@]}"
+            gh release edit "$tag" --repo "$repo" --draft=false
+          else
+            gh release create "$tag" "${assets[@]}" --repo "$repo" --verify-tag --title "$tag" \
+              --generate-notes
+          fi
