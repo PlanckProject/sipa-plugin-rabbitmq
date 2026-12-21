@@ -164,8 +164,6 @@ jobs:
   publish:
     needs: build
     runs-on: ubuntu-24.04
-    permissions:
-      contents: write
     steps:
       - uses: actions/download-artifact@v8
         with:
@@ -177,9 +175,16 @@ jobs:
           path: dist
           merge-multiple: true
 
+      - name: Create GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.PLANCK_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.PLANCK_BOT_PRIVATE_KEY }}
+
       - name: Push the version commit and publish the GitHub Release
         env:
-          GH_TOKEN: ${{ secrets.GH_ACTIONS_PAT || github.token }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           gh auth setup-git --hostname github.com
           shopt -s nullglob
